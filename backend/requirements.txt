@@ -1,6 +1,7 @@
 fastapi
-uvicorn
+uvicorn[standard]
 scikit-learn
+numpy
 edge-tts
 pydantic
-httpx
+httpx[http2]

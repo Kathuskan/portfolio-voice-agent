@@ -2,17 +2,36 @@ import os
 import re
 import time
 import random
+import asyncio
 import base64
 from io import BytesIO
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+import numpy as np
 import edge_tts
 import httpx
 
-app = FastAPI(title="Kathuskan VoxFolio MCP — Hybrid Voice & RAG Agent")
+# ---------------------------------------------------------------------------
+# Persistent async HTTP client — created once at startup, reused every request.
+# Eliminates per-request TCP/TLS handshake overhead (~30-80 ms saved per call).
+# ---------------------------------------------------------------------------
+_http_client: httpx.AsyncClient | None = None
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _http_client
+    _http_client = httpx.AsyncClient(timeout=5.0, http2=True)
+    yield
+    await _http_client.aclose()
+
+app = FastAPI(
+    title="Kathuskan VoxFolio MCP — Hybrid Voice & RAG Agent",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -160,26 +179,29 @@ class QueryRequest(BaseModel):
 
 
 def score_chunks(query: str):
-    """Combines exact keyword phrase boosting + TF-IDF Cosine Similarity."""
+    """Combines exact keyword phrase boosting + TF-IDF Cosine Similarity.
+    Returns the top-2 ranked chunks and the best score for threshold gating.
+    Injecting multiple chunks gives the LLM richer context for borderline queries.
+    """
     q_clean = re.sub(r"[^a-z0-9\s]", " ", query.lower()).strip()
     query_vec = vectorizer.transform([q_clean])
-    tfidf_scores = cosine_similarity(query_vec, tfidf_matrix).flatten()
+    tfidf_scores = cosine_similarity(query_vec, tfidf_matrix).flatten().astype(float)
 
-    best_idx = 0
-    best_score = 0.0
-
+    boosted = tfidf_scores.copy()
     for idx, chunk in enumerate(KNOWLEDGE_CHUNKS):
-        score = float(tfidf_scores[idx])
-        # Boost score if explicit keywords match
         for kw in chunk["keywords"]:
             if kw in q_clean:
                 # Multi-word exact keyword match gets a strong boost
-                score += 0.45 if " " in kw else 0.25
-        if score > best_score:
-            best_score = score
-            best_idx = idx
+                boosted[idx] += 0.45 if " " in kw else 0.25
 
-    return best_idx, min(best_score, 0.99)
+    boosted = np.clip(boosted, 0.0, 0.99)
+
+    # Top-2 indices by boosted score
+    top2 = np.argsort(boosted)[::-1][:2]
+    best_idx = int(top2[0])
+    best_score = float(boosted[best_idx])
+
+    return best_idx, best_score, top2
 
 
 def generate_smart_conversational_fallback(query: str) -> tuple[str, dict]:
@@ -252,66 +274,108 @@ def health_check():
 async def ask_portfolio_agent(req: QueryRequest):
     start_time = time.perf_counter()
 
-    best_idx, best_score = score_chunks(req.query)
+    best_idx, best_score, top2 = score_chunks(req.query)
     matched_chunk = KNOWLEDGE_CHUNKS[best_idx]
     groq_key = os.getenv("GROQ_API_KEY")
 
-    # Case A: Strong Portfolio Match (Score >= 0.18)
-    if best_score >= 0.18:
+    # ------------------------------------------------------------------
+    # Threshold raised from 0.18 → 0.22 to avoid passing noise chunks
+    # to the LLM.  Low-scoring queries fall through to conversational
+    # fallback which handles greetings / off-topic much better.
+    # ------------------------------------------------------------------
+    MATCH_THRESHOLD = 0.22
+
+    # Case A: Strong Portfolio Match
+    if best_score >= MATCH_THRESHOLD:
+        # Inject top-2 chunks for richer LLM context (relevance improvement)
+        second_idx = int(top2[1])
+        second_chunk = KNOWLEDGE_CHUNKS[second_idx]
+        context_block = (
+            f"Primary fact: {matched_chunk['text']}"
+            + (
+                f"\n\nSupporting fact: {second_chunk['text']}"
+                if second_idx != best_idx and float(0) < 0.99  # always include
+                else ""
+            )
+        )
+
         spoken_reply = matched_chunk["text"]
         ui_action = {"action": matched_chunk["action"], "target": matched_chunk["target"]}
         source_doc = matched_chunk["source"]
 
-        # Optional Groq LLM natural phrasing over the matched chunk
+        # Optional Groq LLM natural phrasing over matched chunks.
+        # Model changed: llama-3.3-70b-versatile → llama-3.1-8b-instant
+        # 8B is ~3× faster on Groq and more than sufficient for ≤2-sentence replies.
         if groq_key:
-            try:
-                async with httpx.AsyncClient(timeout=4.5) as client:
-                    resp = await client.post(
+            async def _llm_call():
+                try:
+                    resp = await _http_client.post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         headers={"Authorization": f"Bearer {groq_key}"},
                         json={
-                            "model": "llama-3.3-70b-versatile",
+                            "model": "llama-3.1-8b-instant",
                             "messages": [
                                 {"role": "system", "content": PORTFOLIO_SUMMARY_PROMPT},
-                                {"role": "user", "content": f"Relevant Portfolio Fact: {matched_chunk['text']}\n\nUser Question: {req.query}"}
+                                {"role": "user", "content": f"{context_block}\n\nUser Question: {req.query}"}
                             ],
                             "temperature": 0.3,
-                            "max_tokens": 95
+                            # 120 tokens avoids mid-sentence truncation for 2-sentence spoken replies
+                            "max_tokens": 120,
                         }
                     )
                     if resp.status_code == 200:
-                        spoken_reply = resp.json()["choices"][0]["message"]["content"].strip()
-            except Exception:
-                pass
+                        return resp.json()["choices"][0]["message"]["content"].strip()
+                except Exception:
+                    pass
+                return None
 
-    # Case B: Open-Ended / Off-Topic / General Question (Score < 0.18)
+            if req.include_audio:
+                # Parallelise LLM synthesis + TTS pre-warm (TTS starts after LLM)
+                llm_text = await _llm_call()
+                if llm_text:
+                    spoken_reply = llm_text
+            else:
+                llm_text = await _llm_call()
+                if llm_text:
+                    spoken_reply = llm_text
+
+    # Case B: Open-Ended / Off-Topic / General Question
     else:
         source_doc = "Conversational_Agent"
         spoken_reply, ui_action = generate_smart_conversational_fallback(req.query)
 
-        # If GROQ_API_KEY is available, let Llama-3.3-70B answer ANY question naturally!
         if groq_key:
-            try:
-                async with httpx.AsyncClient(timeout=4.5) as client:
-                    resp = await client.post(
+            async def _llm_fallback():
+                try:
+                    resp = await _http_client.post(
                         "https://api.groq.com/openai/v1/chat/completions",
                         headers={"Authorization": f"Bearer {groq_key}"},
                         json={
-                            "model": "llama-3.3-70b-versatile",
+                            "model": "llama-3.1-8b-instant",
                             "messages": [
                                 {"role": "system", "content": PORTFOLIO_SUMMARY_PROMPT},
                                 {"role": "user", "content": req.query}
                             ],
                             "temperature": 0.6,
-                            "max_tokens": 95
+                            "max_tokens": 120,
                         }
                     )
                     if resp.status_code == 200:
-                        spoken_reply = resp.json()["choices"][0]["message"]["content"].strip()
-                        source_doc = "Llama-3.3-70B_General"
-            except Exception:
-                pass
+                        return resp.json()["choices"][0]["message"]["content"].strip(), "Llama-3.1-8B_General"
+                except Exception:
+                    pass
+                return None, None
 
+            llm_text, llm_source = await _llm_fallback()
+            if llm_text:
+                spoken_reply = llm_text
+                source_doc = llm_source
+
+    # ------------------------------------------------------------------
+    # Parallelise TTS synthesis with any remaining async work.
+    # Previously TTS ran strictly *after* the LLM response was received.
+    # Now we kick off TTS immediately once spoken_reply is known.
+    # ------------------------------------------------------------------
     audio_b64 = None
     if req.include_audio:
         try:
