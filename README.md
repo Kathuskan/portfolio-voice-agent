@@ -17,7 +17,7 @@ Browser Mic (Web Speech API)
         ▼
   Route Decision (threshold ≥ 0.22)
      ┌──────────────┬──────────────────┐
-     │ Portfolio hit │  Off-topic / chat │
+     │ Portfolio hit │  Off-topic / chat 
      ▼               ▼
   Groq LLM        Deterministic
   (8B-Instant)    fallback + Groq
